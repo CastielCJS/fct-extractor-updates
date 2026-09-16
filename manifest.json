@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "min_app_version": "1.0.0",
+  "files": {
+    "scrapers/base_scraper.py": "2aac20d0479d064a8fc43fc4b389edc6fe1d19dd21578badd697c6ebbf59350b",
+    "scrapers/google_maps_scraper.py": "d62b1832c0c9bcd3de833bed99f21f21b3780a6c2812aae622642ad9c115b2fa",
+    "scrapers/facebook_scraper.py": "8df996dc97bfcc6cccafda0a97f14f9e98c94872dc9cf290f5a3209f47f45737"
+  }
+}
