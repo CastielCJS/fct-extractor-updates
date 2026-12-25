@@ -7,7 +7,9 @@ import random
 from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import Generator
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urljoin, urlparse, parse_qs
+
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from core.models import BusinessRecord
 from core.browser_manager import BrowserManager
@@ -107,6 +109,13 @@ class BaseScraper(ABC):
 
         return True
 
+    def _is_google_sign_in(self, page) -> bool:
+        """Google asks logged-out users to sign in to see deeper result pages."""
+        try:
+            return "accounts.google." in page.url or page.title().startswith("Sign in to continue")
+        except Exception:
+            return False
+
     def _has_google_results(self, page) -> bool:
         """Check if the page has normal Google search results."""
         try:
@@ -146,8 +155,9 @@ class BaseScraper(ABC):
         """Extract links from Google search results matching a site filter.
 
         Returns list of dicts with 'href', 'title', 'snippet' keys.
-        Google now wraps result links as opaque "/goto?url=..." redirects, so
-        each link is resolved to its real destination before filtering.
+        Google wraps result links as opaque "/goto?url=..." redirects. Those
+        are returned unresolved: Google throttles them, so the caller resolves
+        them one by one (_resolve_google_href) between detail page visits.
         """
         results = []
         seen_hrefs = set()
@@ -157,8 +167,10 @@ class BaseScraper(ABC):
             for h3 in headings:
                 try:
                     link_el = h3.locator('xpath=ancestor::a[1]').first
-                    href = self._resolve_google_href(page, link_el.get_attribute("href") or "")
-                    if not href or site_filter not in href.lower() or href in seen_hrefs:
+                    href = link_el.get_attribute("href") or ""
+                    if not href or href in seen_hrefs:
+                        continue
+                    if not self._is_google_redirect(href) and site_filter not in href.lower():
                         continue
                     seen_hrefs.add(href)
 
@@ -182,12 +194,19 @@ class BaseScraper(ABC):
 
         return results
 
+    # Max seconds to wait for Google to let one "/goto" link through
+    GOTO_WAIT_SECONDS = 30
+
+    @staticmethod
+    def _is_google_redirect(href: str) -> bool:
+        parsed = urlparse(urljoin("https://www.google.com", href))
+        return "google." in parsed.netloc and parsed.path in ("/goto", "/url")
+
     def _resolve_google_href(self, page, href: str) -> str:
         """Turn a Google result href into the real destination URL."""
         if not href:
             return ""
-        if href.startswith("/"):
-            href = "https://www.google.com" + href
+        href = urljoin("https://www.google.com", href)
 
         parsed = urlparse(href)
         if "google." not in parsed.netloc:
@@ -200,14 +219,54 @@ class BaseScraper(ABC):
             if value.startswith("http"):
                 return value
 
-        # New style: /goto?url=<opaque token> → 302 redirect to real URL
-        if parsed.path in ("/goto", "/url"):
-            try:
-                response = page.context.request.get(href, max_redirects=0, timeout=10000)
-                return response.headers.get("location", "")
-            except Exception as e:
-                print(f"[DEBUG] Failed to resolve Google link {href[:80]}: {e}", flush=True)
+        # New style: /goto?url=<opaque token>
+        if self._is_google_redirect(href):
+            return self._follow_google_redirect(page, href)
         return ""
+
+    def _follow_google_redirect(self, page, href: str) -> str:
+        """Open a "/goto" link in a browser tab and return where it leads.
+
+        After a couple of links Google answers with a "Verifying your request"
+        page that continues by itself after a few seconds. That needs a real
+        tab; a plain HTTP request never gets past it.
+        """
+        targets = []
+
+        def is_target(url: str) -> bool:
+            parsed = urlparse(url)
+            return parsed.scheme in ("http", "https") and "google." not in parsed.netloc
+
+        def on_request(request):
+            # First hop outside Google, before the site redirects (e.g. to login)
+            if request.is_navigation_request() and is_target(request.url):
+                targets.append(request.url)
+
+        tab = None
+        try:
+            tab = page.context.new_page()
+            tab.on("request", on_request)
+            deadline = time.time() + self.GOTO_WAIT_SECONDS
+            try:
+                tab.goto(href, referer=page.url, wait_until="commit", timeout=10000)
+            except Exception:
+                pass  # May be interrupted by the redirect itself; checked below
+            while not targets and time.time() < deadline and not self._stop_event.is_set():
+                try:
+                    tab.wait_for_url(is_target, wait_until="commit", timeout=1000)
+                except PlaywrightTimeoutError:
+                    continue
+            if not targets and not self._stop_event.is_set():
+                print(f"[DEBUG] Google did not let link through in {self.GOTO_WAIT_SECONDS}s: {href[:80]}", flush=True)
+        except Exception as e:
+            print(f"[DEBUG] Failed to resolve Google link {href[:80]}: {e}", flush=True)
+        finally:
+            if tab:
+                try:
+                    tab.close()
+                except Exception:
+                    pass
+        return targets[0] if targets else ""
 
     def _click_google_next(self, page) -> bool:
         """Click the next page button on Google search results."""
@@ -251,11 +310,21 @@ class GoogleSeoScraper(BaseScraper):
     PLATFORM: str = ""
     SITE_FILTER: str = ""
     GOOGLE_QUERY: str = ""
+    MAX_NO_PHONE_PAGES = 5  # Give up after this many pages in a row without a phone
+    _login_streak = 0
+    _saw_login = False
+    LOGIN_WALL_LIMIT = 3  # Login pages in a row that mean the site blocks us
     PARALLEL_TABS = 3  # Number of detail pages to visit in parallel
 
     def search(self, keyword: str, max_results: int,
                start_page: int = 0) -> Generator[BusinessRecord, None, None]:
         """Google dork search → visit detail pages in parallel → extract phone/email."""
+        # Hit the login wall on an earlier keyword of this job: don't keep knocking
+        if self._site_blocked():
+            self._send_status(f"{self.PLATFORM}: access limited, skipping '{keyword}'")
+            return
+
+        self._login_streak = 0
         page = None
         try:
             page = self.browser.new_page(native_user_agent=True)
@@ -264,7 +333,8 @@ class GoogleSeoScraper(BaseScraper):
             query = self.GOOGLE_QUERY.format(keyword=keyword)
             max_pages = max((max_results * 3) // 10, 10)
 
-            empty_pages = 0
+            empty_pages = 0     # Consecutive pages without Google results
+            no_phone_pages = 0  # Consecutive pages with results but no phone
 
             for page_num in range(start_page, max_pages):
                 if self._check_stop():
@@ -278,6 +348,10 @@ class GoogleSeoScraper(BaseScraper):
                     url += f"&start={start}"
                 page.goto(url, wait_until="domcontentloaded", timeout=30000)
                 self._short_delay()
+                if self._is_google_sign_in(page):
+                    print(f"[DEBUG] {self.PLATFORM}: Google wants a sign-in from page {page_num + 1}, ending keyword", flush=True)
+                    self._send_status(f"{self.PLATFORM}: Google shows no more results without sign-in, moving on...")
+                    break
                 self._wait_for_captcha(page)
                 if page_num == start_page:
                     self._dismiss_google_consent(page)
@@ -295,6 +369,8 @@ class GoogleSeoScraper(BaseScraper):
                     self._random_delay()
                     continue
 
+                empty_pages = 0
+
                 # Prepare items with parsed names
                 items = []
                 for item in results:
@@ -308,7 +384,9 @@ class GoogleSeoScraper(BaseScraper):
                     if self._check_stop():
                         break
 
-                    batch = items[batch_start:batch_start + self.PARALLEL_TABS]
+                    batch = self._resolve_batch(page, items[batch_start:batch_start + self.PARALLEL_TABS])
+                    if not batch:
+                        continue
                     self._send_status(f"{self.PLATFORM}: Visiting {len(batch)} detail pages in parallel...")
                     batch_results = self._extract_batch(batch)
 
@@ -346,14 +424,25 @@ class GoogleSeoScraper(BaseScraper):
                         yield record
                         page_yielded += 1
 
+                    if self._login_streak >= self.LOGIN_WALL_LIMIT:
+                        break
                     self._short_delay()
 
+                if self._login_streak >= self.LOGIN_WALL_LIMIT:
+                    print(f"[DEBUG] {self.PLATFORM}: login wall, stopping", flush=True)
+                    self.browser.blocked_platforms = {self.PLATFORM}
+                    message = self._login_wall_message()
+                    self._send_status(message)
+                    self._show_notice(message)
+                    break
+
                 if page_yielded > 0:
-                    empty_pages = 0
+                    no_phone_pages = 0
                 else:
-                    empty_pages += 1
-                    if empty_pages >= 2:
-                        print(f"[DEBUG] {self.PLATFORM}: 2 consecutive empty pages, stopping", flush=True)
+                    # Broad keywords often start with pages of groups and posts
+                    no_phone_pages += 1
+                    if no_phone_pages >= self.MAX_NO_PHONE_PAGES:
+                        print(f"[DEBUG] {self.PLATFORM}: {no_phone_pages} consecutive pages without phones, stopping", flush=True)
                         break
 
                 self._random_delay()
@@ -371,6 +460,20 @@ class GoogleSeoScraper(BaseScraper):
                 except Exception:
                     pass
 
+    def _resolve_batch(self, page, items: list[dict]) -> list[dict]:
+        """Resolve Google redirects, keeping only links on the target site."""
+        resolved = []
+        for item in items:
+            if self._check_stop():
+                break
+            self._send_status(f"{self.PLATFORM}: Opening Google result '{item['name'][:40]}'...")
+            href = self._resolve_google_href(page, item["href"])
+            if href and self.SITE_FILTER in href.lower():
+                resolved.append({**item, "href": href})
+            else:
+                print(f"[DEBUG] {self.PLATFORM}: skipping '{item['name']}' — link not resolved ({href or 'none'})", flush=True)
+        return resolved
+
     def _extract_batch(self, items: list[dict]) -> list[tuple]:
         """Visit detail pages sequentially.
 
@@ -381,15 +484,85 @@ class GoogleSeoScraper(BaseScraper):
         """
         results = []
         for item in items:
-            if self._check_stop():
+            if self._check_stop() or self._login_streak >= self.LOGIN_WALL_LIMIT:
                 results.append(("", "", ""))
                 continue
+            phone = self._phone_from_google(item)
+            if phone:
+                # Saves a visit; the site limits how many pages we may open
+                results.append((phone, "", ""))
+                continue
             try:
-                detail_url = self._get_detail_url(item["href"])
-                results.append(self._extract_contact(detail_url))
+                phone = email = website = ""
+                self._saw_login = False
+                for detail_url in self._get_detail_urls(item["href"]):
+                    if self._check_stop():
+                        break
+                    found = self._extract_contact(detail_url)
+                    phone = phone or found[0]
+                    email = email or found[1]
+                    website = website or found[2]
+                    if phone:
+                        break
+                if phone or email or website:
+                    self._login_streak = 0
+                elif self._saw_login:
+                    self._login_streak += 1
+                results.append((phone, email, website))
             except Exception:
                 results.append(("", "", ""))
         return results
+
+    def _site_blocked(self) -> bool:
+        # Kept on the browser manager, which lives exactly as long as one job
+        blocked = getattr(self.browser, "blocked_platforms", None)
+        return isinstance(blocked, set) and self.PLATFORM in blocked
+
+    def _is_login_page(self, url: str) -> bool:
+        """Whether the site sent us to its login page. Override per site."""
+        return False
+
+    def _login_wall_message(self) -> str:
+        return f"{self.PLATFORM} is limiting access. Results so far are kept. Please try again later."
+
+    def _show_notice(self, text: str):
+        """Pop up a message without blocking the job.
+
+        The status bar is overwritten when the job completes, so it can't
+        carry something the user has to know afterwards.
+        """
+        def show():
+            try:
+                import ctypes
+                # MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND
+                ctypes.windll.user32.MessageBoxW(None, text, self.PLATFORM, 0x30 | 0x40000 | 0x10000)
+            except Exception:
+                pass
+        threading.Thread(target=show, daemon=True).start()
+
+    def _phone_from_google(self, item: dict) -> str:
+        """Phone number shown in the Google result itself, if any."""
+        for text in (item.get("snippet", ""), item.get("title", "")):
+            # Drop numbers Google cut off ("012-345 67 ...")
+            text = re.sub(r"[+(]?\d[\d\s()\-]*(?:\.\.\.|…)(?!\s*\d)", self._keep_whole_number, text)
+            whatsapp = re.search(r"(?:wa\.me|wh?at?sap+\.\w+|wasap+\.\w+)/\+?(\d{10,15})\b", text, re.I)
+            if whatsapp:
+                return "+" + whatsapp.group(1)
+            phone = self._extract_phone(text)
+            if phone:
+                return phone
+            # Local numbers written without separators: 0132491911, 016 7797785
+            local = re.search(r"(?<![\d/+])0\d{1,2}[\s\-]?\d{7,8}(?!\d)", text)
+            if local:
+                return local.group(0)
+        return ""
+
+    @staticmethod
+    def _keep_whole_number(match) -> str:
+        # "0132491911 ... " (space before the dots) is complete when long enough
+        digits = re.sub(r"\D", "", match.group(0))
+        whole = re.search(r"\d\s+(?:\.\.\.|…)$", match.group(0)) and len(digits) >= 10
+        return match.group(0) if whole else " "
 
     def _get_google_results(self, page) -> list[dict]:
         """Get Google result links. Override for multi-site searches (e.g. Twitter)."""
@@ -404,6 +577,10 @@ class GoogleSeoScraper(BaseScraper):
     def _get_detail_url(self, href: str) -> str:
         """Build the detail/about page URL from the Google result href."""
         pass
+
+    def _get_detail_urls(self, href: str) -> list[str]:
+        """Pages to try in order until one shows a phone. Empty = skip result."""
+        return [self._get_detail_url(href)]
 
     def _extract_contact(self, detail_url: str) -> tuple:
         """Visit a page and extract phone, email, and website from visible text."""
@@ -429,6 +606,10 @@ class GoogleSeoScraper(BaseScraper):
             # Use time.sleep instead of page.wait_for_timeout to avoid
             # libuv assertion crash on Windows (new_time >= loop->time)
             time.sleep(4)
+
+            if self._is_login_page(detail_page.url):
+                self._saw_login = True
+                return "", "", ""
 
             try:
                 visible_text = detail_page.locator("body").inner_text(timeout=5000)
